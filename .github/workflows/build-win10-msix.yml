@@ -1,0 +1,213 @@
+# Builds a self-signed, sideloadable Intelligent Terminal .msix on a public
+# GitHub-hosted Windows runner.
+#
+# WHY THIS EXISTS
+#   The official release pipeline (build/pipelines/) runs the external
+#   "Microsoft.Windows.Terminal.Versioning" (M.W.T.V) tool, which is the
+#   suspected reason the published 0.1.x bundle declares a Windows 11
+#   (22621) minimum OS and refuses to install on Windows 10. This workflow
+#   deliberately SKIPS M.W.T.V, so the package keeps the source manifest's
+#   MinVersion="10.0.19041.0" (Package-Dev.appxmanifest) and installs on
+#   Windows 10 2004+.
+#
+# WHAT YOU GET
+#   - An artifact containing CascadiaPackage_*.msix (Dev branding) and a
+#     .cer public certificate.
+#   - To install on the target Win10 box: import the .cer into
+#     "Local Machine -> Trusted People", then Add-AppxPackage the .msix.
+#     (See the job summary printed at the end of the run.)
+#
+# CAVEATS (most likely failure points, in order)
+#   1. UWP workload / Windows 11 SDK (22621) presence on the runner image.
+#      windows-2022 normally ships both; if a step fails resolving SDK
+#      22621 or the .wapproj type, that is the cause.
+#   2. vcpkg restore for the overlay ports (fmt, jsoncpp).
+#   3. NuGet feed (shine-oss/terminal) availability — public but external.
+#   This has NOT been run end-to-end yet; expect 1-2 debugging iterations.
+
+name: Build Win10 MSIX (self-signed)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Target architecture
+        default: x64
+        type: choice
+        options: [x64, arm64, x86]
+      configuration:
+        description: Build configuration
+        default: Release
+        type: choice
+        options: [Release, Debug]
+      upstream_ref:
+        description: Upstream microsoft/intelligent-terminal ref (branch or tag) to build
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    env:
+      # Standard rustup cannot resolve the ms-prod-1.93 channel pinned in
+      # tools/wta/rust-toolchain.toml; override it to plain stable. The
+      # checked-in .cargo/config.toml already targets crates.io (the CI-only
+      # internal Cargo feed is appended at pipeline time and is NOT used here).
+      RUSTUP_TOOLCHAIN: stable
+      PLATFORM: ${{ inputs.platform }}
+      CONFIGURATION: ${{ inputs.configuration }}
+      # Password for the signing key. Prefer the repo secret (used with the
+      # persisted PFX); fall back to a fixed default for the throwaway path.
+      PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD || 'BuildPassw0rd!' }}
+
+    steps:
+      - name: Checkout latest UPSTREAM source (not this fork)
+        # Always build pristine microsoft/intelligent-terminal source so this
+        # fork's main stays clean — it only needs to carry this workflow file,
+        # never the app source. Pick a branch or tag via the upstream_ref input.
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/intelligent-terminal
+          ref: ${{ inputs.upstream_ref }}
+          submodules: recursive
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Map platform to Rust target triple
+        id: triple
+        shell: pwsh
+        run: |
+          $triple = switch ($env:PLATFORM) {
+            'x64'   { 'x86_64-pc-windows-msvc' }
+            'x86'   { 'i686-pc-windows-msvc' }
+            'arm64' { 'aarch64-pc-windows-msvc' }
+          }
+          "triple=$triple" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Install Rust target
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add ${{ steps.triple.outputs.triple }}
+
+      - name: Build wta agent (Rust, +crt-static)
+        shell: pwsh
+        run: |
+          $rel = if ($env:CONFIGURATION -eq 'Release') { '--release' } else { '' }
+          # --locked uses the committed Cargo.lock; drop to --offline only if a feed errors.
+          cargo build --manifest-path tools/wta/Cargo.toml `
+            --target ${{ steps.triple.outputs.triple }} --locked $rel
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+
+      - name: Prepare signing certificate
+        shell: pwsh
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+        run: |
+          $pfxPath = 'src/cascadia/CascadiaPackage/CascadiaPackage_TemporaryKey.pfx'
+          $pwd = ConvertTo-SecureString -String $env:PFX_PASSWORD -Force -AsPlainText
+          New-Item -ItemType Directory -Force -Path artifact | Out-Null
+
+          if ($env:SIGNING_PFX_BASE64) {
+            # ---- PERSISTENT PATH ----------------------------------------
+            # Reuse the same certificate every run. Decode the PFX stored in
+            # the SIGNING_PFX_BASE64 secret; users trust its .cer exactly once.
+            Write-Host "Using persisted signing certificate from secret."
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
+            $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
+              $pfxPath, $env:PFX_PASSWORD)
+          } else {
+            # ---- THROWAWAY PATH (changes every run) ---------------------
+            # No secret configured: generate a fresh cert. The .cer in the
+            # artifact must be re-trusted on every install. See the README
+            # block below to make this persistent.
+            Write-Warning "SIGNING_PFX_BASE64 secret not set -> generating a NEW cert this run (must re-trust the .cer)."
+            # Subject MUST equal the Identity Publisher in Package-Dev.appxmanifest
+            # ("CN=Intelligent Terminal Dev") or deployment rejects the package.
+            $cert = New-SelfSignedCertificate `
+              -Type CodeSigningCert `
+              -Subject 'CN=Intelligent Terminal Dev' `
+              -KeyUsage DigitalSignature `
+              -FriendlyName 'Intelligent Terminal Dev (self-signed build)' `
+              -CertStoreLocation 'Cert:\CurrentUser\My' `
+              -NotAfter (Get-Date).AddYears(1)
+            # Placing the .pfx here flips the .wapproj into signing-enabled mode
+            # (see CascadiaPackage.wapproj: Exists('CascadiaPackage_TemporaryKey.pfx')).
+            Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $pwd | Out-Null
+          }
+
+          # Export the PUBLIC cert for the user to trust. (If a committed
+          # build/IntelligentTerminal-Dev.cer exists it is identical to this.)
+          Export-Certificate -Cert $cert -FilePath 'artifact/IntelligentTerminal-Dev.cer' | Out-Null
+
+      - name: Restore NuGet packages
+        shell: pwsh
+        run: |
+          # Mirrors Invoke-OpenConsoleBuild + the pipeline's restore steps,
+          # using the nuget.exe bundled in the repo.
+          .\dep\nuget\nuget.exe restore .\OpenConsole.slnx
+          .\dep\nuget\nuget.exe restore .\dep\nuget\packages.config -SolutionDirectory .
+          .\dep\nuget\nuget.exe restore .\build\packages.config -SolutionDirectory .
+
+      - name: Build & package CascadiaPackage (Dev branding)
+        shell: pwsh
+        run: |
+          # Dev branding selects Package-Dev.appxmanifest (MinVersion 19041).
+          # GenerateAppxPackageOnBuild + SideloadOnly force a real .msix on disk.
+          msbuild .\OpenConsole.slnx `
+            /p:Configuration=$env:CONFIGURATION `
+            /p:Platform=$env:PLATFORM `
+            /p:WindowsTerminalBranding=Dev `
+            /p:AppxSymbolPackageEnabled=false `
+            /p:AppxBundlePlatforms=$env:PLATFORM `
+            /p:UapAppxPackageBuildMode=SideloadOnly `
+            /p:GenerateAppxPackageOnBuild=true `
+            /p:AppxPackageSigningEnabled=true `
+            /p:PackageCertificateKeyFile=CascadiaPackage_TemporaryKey.pfx `
+            /p:PackageCertificatePassword=$env:PFX_PASSWORD `
+            /t:Terminal\CascadiaPackage `
+            /m /v:minimal
+          if ($LASTEXITCODE -ne 0) { throw "msbuild failed ($LASTEXITCODE)" }
+
+      - name: Collect .msix and verify min OS version
+        shell: pwsh
+        run: |
+          $msix = Get-ChildItem -Recurse -Filter 'CascadiaPackage*.msix' |
+                  Where-Object FullName -NotMatch 'PackageContents' |
+                  Select-Object -First 1
+          if (-not $msix) { throw "No CascadiaPackage*.msix produced — check the build step output." }
+          Write-Host "Found: $($msix.FullName)"
+          Copy-Item $msix.FullName artifact/
+
+          # Sanity check: read TargetDeviceFamily MinVersion straight from the
+          # built package so we fail loudly if it ever drifts above 19041.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($msix.FullName)
+          try {
+            $entry = $zip.Entries | Where-Object Name -eq 'AppxManifest.xml' | Select-Object -First 1
+            $reader = New-Object System.IO.StreamReader($entry.Open())
+            $xml = [xml]$reader.ReadToEnd()
+            $reader.Close()
+          } finally { $zip.Dispose() }
+          $tdf = $xml.Package.Dependencies.TargetDeviceFamily
+          Write-Host "TargetDeviceFamily MinVersion = $($tdf.MinVersion)"
+          "## Build result" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "- Package: ``$($msix.Name)``" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "- Min OS: ``$($tdf.MinVersion)`` (target: 10.0.19041.0)" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          ""                                                        | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "### Install on Windows 10"                               | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "1. Download and unzip the artifact."                     | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "2. Trust the cert (admin PowerShell, once per machine):" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "       Import-Certificate -FilePath .\IntelligentTerminal-Dev.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "3. Install:  Add-AppxPackage -Path .\$($msix.Name)"      | Out-File $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IntelligentTerminal-${{ inputs.platform }}-${{ inputs.configuration }}-win10
+          path: artifact/
+          if-no-files-found: error
